@@ -1,10 +1,11 @@
+import tempfile
 import unittest
 from unittest import mock
 
 from app.config import Settings
 from app.rag.answerer import PolicyAnswerer
 from app.rag.chunker import load_policy_chunks
-from app.rag.retriever import BM25Retriever
+from app.rag.retriever import BM25Retriever, ChromaRetriever
 from tests.helpers import NOT_FOUND, ScriptedLLM, answer
 
 
@@ -81,6 +82,52 @@ class AnswererTests(unittest.TestCase):
         self.assertIn(("rag_citation_valid", 1), calls)
         self.assertIn(("rag_answerable", 0), calls)
         self.assertIn(("rag_top_score", 0.0), calls)
+
+
+class _FakeEmbedder:
+    """Deterministic unit-test embedder mapping key policy terms onto orthogonal axes."""
+
+    _AXES = ("sick", "abroad", "holiday", "hotel", "allowance", "salary")
+
+    def __init__(self):
+        self.doc_calls = 0
+
+    def _vec(self, text: str) -> list[float]:
+        low = text.lower()
+        v = [1.0 if kw in low else 0.0 for kw in self._AXES] + [0.1]
+        norm = sum(x * x for x in v) ** 0.5
+        return [x / norm for x in v]
+
+    def encode_documents(self, texts: list[str]) -> list[list[float]]:
+        self.doc_calls += 1
+        return [self._vec(t) for t in texts]
+
+    def encode_query(self, query: str) -> list[float]:
+        return self._vec(query)
+
+
+class ChromaRetrieverTests(unittest.TestCase):
+    def test_chroma_retriever_indexes_searches_persists_and_refuses(self):
+        chunks = load_policy_chunks(Settings().policies_dir)
+        embedder = _FakeEmbedder()
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            retriever = ChromaRetriever(chunks, persist_dir=tmp, embedder=embedder, min_score=0.50)
+            self.assertEqual(embedder.doc_calls, 1)
+            hits = retriever.search("sick leave carry forward", top_k=2)
+            self.assertTrue(hits and hits[0].chunk.source == "leave_policy.md")
+            self.assertGreaterEqual(hits[0].score, 0.50)
+
+            # Reopening with unchanged chunks skips re-embedding completely
+            embedder2 = _FakeEmbedder()
+            retriever2 = ChromaRetriever(chunks, persist_dir=tmp, embedder=embedder2, min_score=0.50)
+            self.assertEqual(embedder2.doc_calls, 0)
+            self.assertTrue(retriever2.search("abroad", top_k=1)[0].chunk.source == "wfh_policy.md")
+
+            # Out-of-KB query scores below Chroma min_score and refuses without calling LLM
+            llm = ScriptedLLM()
+            ans = PolicyAnswerer(retriever2, llm, Settings()).answer("What is the CEO's salary?")
+            self.assertFalse(ans.answerable)
+            self.assertEqual(llm.calls, [])
 
 
 if __name__ == "__main__":

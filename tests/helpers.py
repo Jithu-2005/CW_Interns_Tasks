@@ -71,7 +71,7 @@ def isolated_settings(case: unittest.TestCase) -> Settings:
     schema = f"test_{uuid.uuid4().hex}"
     case.addCleanup(drop_schema, schema)  # registered first, so it runs after the pools are closed
     return dataclasses.replace(Settings(), database_url=TEST_DATABASE_URL, db_schema=schema,
-                               db_connect_timeout_s=5.0)
+                               db_connect_timeout_s=5.0, retriever_backend="bm25")
 
 
 class AppTestCase(unittest.TestCase):

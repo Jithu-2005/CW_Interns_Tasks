@@ -66,3 +66,14 @@ class MultiIntentTests(AppTestCase):
         self.make(ScriptedLLM(planner=[{"intents": [{"type": "drop_database"}, "junk", {"type": "greeting"}]}]))
         r = self.chat("s7", "hello")
         self.assertEqual(r.intents, ["greeting"])
+
+    def test_greeting_alongside_request_does_not_prepend_welcome_blurb(self):
+        self.make(ScriptedLLM(planner=[
+            plan({"type": "greeting"}, balance(), employee_id="E104"),
+            plan({"type": "greeting"}),
+        ]))
+        r = self.chat("s8", "Hi I am E104 and need to know the leave balance")
+        self.assertIn("Leave balances for Priya Menon (E104)", r.reply)
+        self.assertNotIn("Hi! I can answer questions", r.reply)
+        r_greet = self.chat("s8", "Hi")
+        self.assertIn("Hi! I can answer questions", r_greet.reply)

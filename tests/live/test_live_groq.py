@@ -14,7 +14,9 @@ class LiveGroqTests(AppTestCase):
     def setUp(self):
         super().setUp()
         import dataclasses
-        self.settings = dataclasses.replace(self.settings, groq_api_key=KEY, llm_max_retries=3)
+        self.settings = dataclasses.replace(
+            self.settings, groq_api_key=KEY, llm_max_retries=3, retriever_backend="chroma"
+        )
         from app.container import build_container
         from tests.helpers import TODAY
         self.container = build_container(self.settings, None, today_fn=lambda: TODAY)

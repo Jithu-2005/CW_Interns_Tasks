@@ -45,8 +45,13 @@ class Settings:
     db_connect_timeout_s: float = 10.0
     db_statement_timeout_ms: int = 10_000
     timezone: str = "Asia/Kolkata"
+    retriever_backend: str = "chroma"
+    embedding_model: str = "Qwen/Qwen3-Embedding-0.6B"
+    chroma_dir: Path = ROOT_DIR / ".chroma"
+    chroma_collection: str = "hr_policies"
     retrieval_top_k: int = 4
-    retrieval_min_score: float = 2.5  
+    retrieval_min_score: float = 2.5
+    chroma_min_score: float = 0.50
     history_window: int = 6
     max_message_chars: int = 2000
     enforce_casual_cap: bool = True  
@@ -80,7 +85,13 @@ class Settings:
             db_connect_timeout_s=float(os.getenv("DB_CONNECT_TIMEOUT_SECONDS", cls.db_connect_timeout_s)),
             db_statement_timeout_ms=int(os.getenv("DB_STATEMENT_TIMEOUT_MS", cls.db_statement_timeout_ms)),
             timezone=os.getenv("APP_TIMEZONE", cls.timezone),
+            retriever_backend=os.getenv("RETRIEVER_BACKEND", cls.retriever_backend).strip().lower() or cls.retriever_backend,
+            embedding_model=os.getenv("EMBEDDING_MODEL", cls.embedding_model).strip() or cls.embedding_model,
+            chroma_dir=_env_path("CHROMA_DIR", cls.chroma_dir),
+            chroma_collection=os.getenv("CHROMA_COLLECTION", cls.chroma_collection).strip() or cls.chroma_collection,
             retrieval_top_k=int(os.getenv("RETRIEVAL_TOP_K", cls.retrieval_top_k)),
+            retrieval_min_score=float(os.getenv("RETRIEVAL_MIN_SCORE", cls.retrieval_min_score)),
+            chroma_min_score=float(os.getenv("CHROMA_MIN_SCORE", cls.chroma_min_score)),
             enforce_casual_cap=_env_bool("ENFORCE_CASUAL_CAP", cls.enforce_casual_cap),
             log_level=os.getenv("LOG_LEVEL", cls.log_level).upper(),
         )

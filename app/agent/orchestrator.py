@@ -164,7 +164,8 @@ class Orchestrator:
             elif intent.type == "unsupported":
                 parts.append(fmt.unsupported(intent.text))
             elif intent.type == "greeting":
-                parts.append(fmt.greeting())
+                if all(i.type == "greeting" for i in plan.intents) and not (employee_changed and state.draft):
+                    parts.append(fmt.greeting())
 
         # 2) write flow (at most one outcome per turn)
         #    It has its own boundary, so a database error here keeps the read-only answers above.

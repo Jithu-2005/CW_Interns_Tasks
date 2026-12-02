@@ -8,7 +8,7 @@ from app import observability
 from app.config import Settings
 from app.llm import prompts
 from app.llm.client import LLMClient
-from app.rag.retriever import BM25Retriever
+from app.rag.retriever import Retriever
 
 log = logging.getLogger("rag.answerer")
 observe = observability.observe
@@ -25,9 +25,9 @@ class PolicyAnswer:
 
 
 class PolicyAnswerer:
-    """Grounded HR-policy Q&A over the knowledge base (BM25 retrieval + one Groq call)."""
+    """Grounded HR-policy Q&A over the knowledge base (vector/BM25 retrieval + one Groq call)."""
 
-    def __init__(self, retriever: BM25Retriever, llm: LLMClient, settings: Settings):
+    def __init__(self, retriever: Retriever, llm: LLMClient, settings: Settings):
         """Keep the retriever, LLM client and settings."""
         self.retriever, self.llm, self.settings = retriever, llm, settings
 
@@ -36,7 +36,7 @@ class PolicyAnswerer:
         """Tool `rag.answer`: answer one policy question strictly from the KB, with citations.
 
         Refusal layers (never fabricates):
-          1. No chunk scores above `retrieval_min_score` -> refuse WITHOUT calling the LLM.
+          1. No chunk scores above the retriever's score floor -> refuse WITHOUT calling the LLM.
           2. The LLM returns `answerable: false` or empty text -> refuse.
           3. The LLM cites unknown source ids -> fall back to the top retrieved chunk, so an answer
              is never uncited.
@@ -55,8 +55,9 @@ class PolicyAnswerer:
         Side effects:
             None (read-only). One LLM call at most.
         """
+        min_score = getattr(self.retriever, "min_score", self.settings.retrieval_min_score)
         hits = [h for h in self.retriever.search(question, self.settings.retrieval_top_k)
-                if h.score >= self.settings.retrieval_min_score]
+                if h.score >= min_score]
         top_score = round(hits[0].score, 4) if hits else 0.0
         observability.score_span("rag_top_score", top_score, data_type="NUMERIC")
         log.info("tool=rag.answer question=%r hits=%s", question, [(h.chunk.chunk_id, round(h.score, 2)) for h in hits])

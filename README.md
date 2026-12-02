@@ -3,7 +3,7 @@
 A conversational assistant that answers HR-policy questions **strictly from the company knowledge base (with citations)**, checks leave balances, submits leave requests behind **deterministic validation + explicit confirmation**, and reports request status. It handles multi-intent messages, persists state in PostgreSQL across restarts, and lets users resume previous conversations from the UI.
 
 ## Features
-- **Grounded Policy Q&A:** Heading-aware markdown chunking + BM25 retrieval + Groq answerer with validated source citations; refuses out-of-KB questions instead of guessing.
+- **Grounded Policy Q&A:** Heading-aware markdown chunking + **ChromaDB** vector retrieval with **`Qwen/Qwen3-Embedding-0.6B`** embeddings (plus BM25 fallback) and validated source citations; refuses out-of-KB questions instead of guessing.
 - **Multi-Intent & Multi-Turn Flows:** Handles multiple intents in one message (e.g., policy question + balance check + leave application), collects missing slots across turns, and remembers employee identity (by ID like `E101` or full name like `Priya Menon`).
 - **Deterministic Leave Rules & Confirmation:** Validates positive whole days, available balance, non-past start dates, duplicate `(employee_id, leave_type, start_date)`, casual leave cap (`<= 3` days), and sick leave `> 2` days → `PENDING_MEDICAL_DOC_REVIEW`. Writes occur only after explicit confirmation matched to the shown summary fingerprint.
 - **PostgreSQL Persistence:** Leave requests (`leave_requests`), session/draft state (`sessions`), and chat history (`messages`) survive restarts, with per-employee advisory locks for concurrent submissions.
@@ -59,6 +59,10 @@ python -m scripts.chat_cli [session_id]
 | `DATABASE_SCHEMA` | `public` | PostgreSQL schema name |
 | `API_BASE_URL` | `http://localhost:8000` | Backend URL used by the Streamlit UI |
 | `APP_TIMEZONE` | `Asia/Kolkata` | Timezone for relative dates (`today`, `next Monday`) |
+| `RETRIEVER_BACKEND` | `chroma` | Vector store (`chroma` with Qwen3 embeddings, or `bm25`) |
+| `EMBEDDING_MODEL` | `Qwen/Qwen3-Embedding-0.6B` | SentenceTransformer embedding model for ChromaDB |
+| `CHROMA_DIR` | `.chroma` | Persistent ChromaDB directory |
+| `CHROMA_MIN_SCORE` | `0.50` | Cosine similarity floor for out-of-KB refusal |
 | `ENFORCE_CASUAL_CAP` | `true` | Enforce casual leave max 3 days per request |
 | `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` / `LANGFUSE_HOST` | *(none)* | Langfuse tracing & scoring (leave empty to disable) |
 
@@ -82,7 +86,7 @@ python -m scripts.chat_cli [session_id]
 
 ## Tests
 ```powershell
-pytest --ignore=tests/live -v   # 95 offline tests (PostgreSQL required; no LLM key needed)
+pytest --ignore=tests/live -v   # 97 offline tests (PostgreSQL required; no LLM key needed)
 pytest tests/live -v            # 3 live Groq smoke tests (requires GROQ_API_KEY)
-pytest -v                       # full suite (98 tests)
+pytest -v                       # full suite (100 tests)
 ```

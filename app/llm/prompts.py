@@ -39,7 +39,7 @@ Rules:
 6. cancel_draft = the user abandons the pending leave request ("cancel", "never mind").
 7. unsupported = actions outside scope: cancelling/editing an already-submitted request, approving
    leave, payroll, booking travel, raising IT tickets, etc.
-8. greeting = hello / what can you do.
+8. greeting = ONLY when the message is purely a greeting or "what can you do" with no other request (never emit greeting alongside check_balance, apply_leave, policy_question, etc.).
 9. Never invent or default employee_id (e.g. do NOT output E101 unless the user literally wrote E101).
    If the user gives only a name (e.g. "I am Priya Menon"), set employee_id to null and set employee_name.
 

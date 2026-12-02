@@ -14,7 +14,7 @@ from app.domain.employees import EmployeeDirectory
 from app.domain.leave_service import LeaveService
 from app.llm.client import GroqLLM
 from app.rag.answerer import PolicyAnswerer
-from app.rag.retriever import BM25Retriever
+from app.rag.retriever import BM25Retriever, ChromaRetriever, QwenEmbedder
 from app.storage.db import Database
 from app.storage.leave_repo import LeaveRepository
 from app.storage.session_repo import SessionRepository
@@ -32,8 +32,8 @@ TOOLS = {
 
 # Classes whose PUBLIC methods must all have at least a one-line docstring.
 DOCUMENTED_CLASSES = [LeaveService, PolicyAnswerer, Planner, LeaveFlow, Orchestrator, GroqLLM,
-                      SessionRepository, LeaveRepository, EmployeeDirectory, BM25Retriever, Database,
-                      ApiClient]
+                      SessionRepository, LeaveRepository, EmployeeDirectory, BM25Retriever,
+                      ChromaRetriever, QwenEmbedder, Database, ApiClient]
 
 
 class DocstringTests(unittest.TestCase):
