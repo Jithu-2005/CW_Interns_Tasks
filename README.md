@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # HR Policy & Leave Assistant
 
 A conversational assistant for grounded HR policy answers, employee leave balances, and safely confirmed leave requests. The project follows the approved design in `ARCHITECTURE.md`; development proceeds one milestone at a time.
@@ -145,3 +146,6 @@ M0–M8 are implemented. M9.1 provides the Streamlit UI; optional Langfuse traci
 and dataset-driven DeepEval answer evaluation are also available. The UI
 creates/selects demo employee sessions and sends messages only through the
 existing FastAPI endpoints.
+=======
+# CW_Interns_Tasks
+>>>>>>> internship/Abhilash_HR_Leave_Assistant
