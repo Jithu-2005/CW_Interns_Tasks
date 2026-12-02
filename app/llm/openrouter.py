@@ -6,9 +6,11 @@ import json
 import re
 
 import httpx
-from pydantic import SecretStr
+from pydantic import BaseModel, SecretStr, ValidationError
 
 from app.llm.client import InvalidLLMOutputError, LLMError, LLMResponse
+
+_MAX_STRUCTURED_OUTPUT_TOKENS = 8192
 
 
 class OpenRouterClient:
@@ -85,13 +87,80 @@ class OpenRouterClient:
             return parsed
         raise InvalidLLMOutputError("OpenRouter JSON output remained invalid") from last_error
 
+    def complete_json_schema(
+        self,
+        *,
+        system: str,
+        prompt: str,
+        schema: type[BaseModel],
+        max_tokens: int = 4096,
+    ) -> BaseModel:
+        if max_tokens <= 0:
+            raise ValueError("Structured output token limit must be positive.")
+        if not isinstance(schema, type) or not issubclass(schema, BaseModel):
+            raise TypeError("Structured output schema must be a Pydantic model.")
+
+        schema_payload = _strict_json_schema(schema.model_json_schema())
+        response_format: dict[str, object] = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": schema.__name__.lower(),
+                "strict": True,
+                "schema": schema_payload,
+            },
+        }
+        for attempt in range(self.max_retries + 1):
+            token_limit = min(max_tokens * (2**attempt), _MAX_STRUCTURED_OUTPUT_TOKENS)
+            data = self._complete(
+                system=system,
+                prompt=prompt,
+                max_tokens=token_limit,
+                response_format=response_format,
+                provider={"require_parameters": True},
+            )
+            try:
+                choice = _first_choice(data)
+            except InvalidLLMOutputError:
+                if attempt < self.max_retries:
+                    continue
+                raise InvalidLLMOutputError(
+                    "OpenRouter returned an invalid structured response."
+                ) from None
+            finish_reason = choice.get("finish_reason")
+            if finish_reason == "length":
+                continue
+            if finish_reason != "stop":
+                raise InvalidLLMOutputError(
+                    "OpenRouter structured response did not finish normally."
+                )
+
+            try:
+                content = _message_content(data)
+                parsed = json.loads(content)
+                if not isinstance(parsed, dict):
+                    raise InvalidLLMOutputError(
+                        "OpenRouter structured output must be a JSON object."
+                    )
+                return schema.model_validate(parsed)
+            except (json.JSONDecodeError, InvalidLLMOutputError, ValidationError):
+                if attempt < self.max_retries:
+                    continue
+                raise InvalidLLMOutputError(
+                    "OpenRouter returned invalid structured output."
+                ) from None
+
+        raise InvalidLLMOutputError(
+            "OpenRouter structured response remained truncated after retries."
+        ) from None
+
     def _complete(
         self,
         *,
         system: str,
         prompt: str,
         max_tokens: int,
-        response_format: dict[str, str] | None,
+        response_format: dict[str, object] | None,
+        provider: dict[str, object] | None = None,
     ) -> dict[str, object]:
         payload: dict[str, object] = {
             "model": self.model,
@@ -104,6 +173,8 @@ class OpenRouterClient:
         }
         if response_format is not None:
             payload["response_format"] = response_format
+        if provider is not None:
+            payload["provider"] = provider
 
         last_error: Exception | None = None
         for attempt in range(self.max_retries + 1):
@@ -133,13 +204,18 @@ class OpenRouterClient:
         raise LLMError("OpenRouter request failed after retries") from last_error
 
 
-def _message_content(data: dict[str, object]) -> str:
+def _first_choice(data: dict[str, object]) -> dict[str, object]:
     choices = data.get("choices")
     if not isinstance(choices, list) or not choices:
         raise InvalidLLMOutputError("OpenRouter response contains no choices")
     first = choices[0]
     if not isinstance(first, dict):
         raise InvalidLLMOutputError("OpenRouter choice is invalid")
+    return first
+
+
+def _message_content(data: dict[str, object]) -> str:
+    first = _first_choice(data)
     message = first.get("message")
     if not isinstance(message, dict):
         raise InvalidLLMOutputError("OpenRouter message is invalid")
@@ -147,6 +223,24 @@ def _message_content(data: dict[str, object]) -> str:
     if not isinstance(content, str) or not content.strip():
         raise InvalidLLMOutputError("OpenRouter message content is empty")
     return content.strip()
+
+
+def _strict_json_schema(schema: dict[str, object]) -> dict[str, object]:
+    def normalize(value: object) -> None:
+        if isinstance(value, dict):
+            value.pop("default", None)
+            properties = value.get("properties")
+            if isinstance(properties, dict):
+                value["required"] = list(properties)
+                value["additionalProperties"] = False
+            for child in value.values():
+                normalize(child)
+        elif isinstance(value, list):
+            for child in value:
+                normalize(child)
+
+    normalize(schema)
+    return schema
 
 
 def _parse_json_object(content: str) -> dict[str, object]:

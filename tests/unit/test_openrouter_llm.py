@@ -1,8 +1,10 @@
 """OpenRouter and structured LLM adapter tests."""
 
+import json
+
 import httpx
 import pytest
-from pydantic import SecretStr
+from pydantic import BaseModel, SecretStr
 
 from app.graph.classifier import OpenRouterIntentClassifier
 from app.graph.schemas import IntentType
@@ -115,7 +117,10 @@ def test_openrouter_http_status_is_sanitized():
 
 
 def test_openrouter_complete_json_extracts_fenced_object():
+    request_payloads: list[dict[str, object]] = []
+
     def handler(request: httpx.Request) -> httpx.Response:
+        request_payloads.append(json.loads(request.content))
         return httpx.Response(
             200,
             json={"choices": [{"message": {"content": "```json\n{\"intents\":[]}\n```"}}]},
@@ -128,6 +133,8 @@ def test_openrouter_complete_json_extracts_fenced_object():
         client=httpx.Client(transport=httpx.MockTransport(handler)),
     )
     assert client.complete_json(system="test", prompt="test") == {"intents": []}
+    assert request_payloads[0]["response_format"] == {"type": "json_object"}
+    assert "provider" not in request_payloads[0]
 
 
 def test_openrouter_complete_json_rejects_prompt_echo():
@@ -145,3 +152,213 @@ def test_openrouter_complete_json_rejects_prompt_echo():
     )
     with pytest.raises(InvalidLLMOutputError):
         client.complete_json(system="test", prompt="test")
+
+
+def test_openrouter_schema_output_sends_strict_schema_and_required_routing():
+    class Item(BaseModel):
+        label: str
+        reason: str | None = None
+
+    class Result(BaseModel):
+        items: list[Item]
+
+    requests: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        requests.append(payload)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": '{"items":[{"label":"ok","reason":null}]}'},
+                    }
+                ]
+            },
+        )
+
+    client = OpenRouterClient(
+        api_key=SecretStr("test-secret"),
+        model="z-ai/glm-5.3-flash",
+        max_retries=0,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    result = client.complete_json_schema(
+        system="test",
+        prompt="test",
+        schema=Result,
+    )
+
+    assert isinstance(result, Result)
+    assert result.items[0].reason is None
+    assert requests[0]["provider"] == {"require_parameters": True}
+    response_format = requests[0]["response_format"]
+    assert response_format["type"] == "json_schema"
+    json_schema = response_format["json_schema"]
+    assert json_schema["strict"] is True
+    item_schema = json_schema["schema"]["$defs"]["Item"]
+    assert item_schema["required"] == ["label", "reason"]
+    assert item_schema["additionalProperties"] is False
+    assert "default" not in item_schema["properties"]["reason"]
+
+
+def test_openrouter_schema_output_retries_truncation_with_larger_budget():
+    class Result(BaseModel):
+        value: str
+
+    token_limits: list[int] = []
+    responses = [
+        {"finish_reason": "length", "content": '{"value":'},
+        {"finish_reason": "stop", "content": '{"value":"complete"}'},
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        token_limits.append(payload["max_tokens"])
+        completion = responses[len(token_limits) - 1]
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": completion["finish_reason"],
+                        "message": {"content": completion["content"]},
+                    }
+                ]
+            },
+        )
+
+    client = OpenRouterClient(
+        api_key=SecretStr("test-secret"),
+        model="z-ai/glm-5.3-flash",
+        max_retries=1,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    result = client.complete_json_schema(
+        system="test",
+        prompt="test",
+        schema=Result,
+        max_tokens=128,
+    )
+
+    assert result == Result(value="complete")
+    assert token_limits == [128, 256]
+
+
+def test_openrouter_schema_output_retries_malformed_response_shape():
+    class Result(BaseModel):
+        value: str
+
+    responses = [
+        {"unexpected": "shape"},
+        {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {"content": '{"value":"complete"}'},
+                }
+            ]
+        },
+    ]
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=responses.pop(0))
+
+    client = OpenRouterClient(
+        api_key=SecretStr("test-secret"),
+        model="z-ai/glm-5.3-flash",
+        max_retries=1,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    result = client.complete_json_schema(
+        system="test",
+        prompt="test",
+        schema=Result,
+    )
+
+    assert result == Result(value="complete")
+
+
+def test_openrouter_schema_output_retries_malformed_json_without_leaking_content():
+    class Result(BaseModel):
+        value: str
+
+    requests = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": '{"value":"PRIVATE OUTPUT'},
+                    }
+                ]
+            },
+        )
+
+    client = OpenRouterClient(
+        api_key=SecretStr("test-secret"),
+        model="z-ai/glm-5.3-flash",
+        max_retries=1,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    with pytest.raises(InvalidLLMOutputError) as error:
+        client.complete_json_schema(
+            system="test",
+            prompt="test",
+            schema=Result,
+        )
+
+    assert requests == 2
+    assert "PRIVATE OUTPUT" not in str(error.value)
+
+
+def test_openrouter_schema_output_fails_safely_after_invalid_shape():
+    class Result(BaseModel):
+        value: str
+
+    requests = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": '{"private_data":"synthetic-sensitive-value"}'
+                        },
+                    }
+                ]
+            },
+        )
+
+    client = OpenRouterClient(
+        api_key=SecretStr("test-secret"),
+        model="z-ai/glm-5.3-flash",
+        max_retries=1,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    with pytest.raises(InvalidLLMOutputError) as error:
+        client.complete_json_schema(
+            system="test",
+            prompt="test",
+            schema=Result,
+        )
+
+    assert requests == 2
+    assert "synthetic-sensitive-value" not in str(error.value)

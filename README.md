@@ -133,6 +133,12 @@ The full run requires `OPENROUTER_API_KEY`, `HR_LLM_PROVIDER=openrouter`, and
 ignored `data/rag/deepeval_results.json`. Use `--dataset`, `--output`, and
 `--limit` to select a dataset, report path, or smaller smoke run.
 
+When Langfuse tracing is enabled, each evaluation case gets a trace tagged with
+the evaluation run ID, dataset filename, case ID, and judge model. The answer
+correctness, faithfulness, answer relevancy, citation accuracy, and refusal
+accuracy scores are attached to the case trace. Questions, answers, and retrieved
+policy text are not added as trace input or output.
+
 ## Current scope
 
 M0–M8 are implemented. M9.1 provides the Streamlit UI; optional Langfuse tracing

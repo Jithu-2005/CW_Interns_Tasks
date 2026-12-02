@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pydantic import BaseModel
+
 from app.llm.client import LLMResponse
 from app.observability import LangfuseClient, observation
 
@@ -49,5 +51,27 @@ class TracingLLMClient:
             return self.client.complete_json(
                 system=system,
                 prompt=prompt,
+                max_tokens=max_tokens,
+            )
+
+    def complete_json_schema(
+        self,
+        *,
+        system: str,
+        prompt: str,
+        schema: type[BaseModel],
+        max_tokens: int = 4096,
+    ) -> BaseModel:
+        with observation(
+            self.langfuse,
+            name="openrouter.complete_json_schema",
+            as_type="generation",
+            metadata={"operation": "complete_json_schema"},
+            model=self.model,
+        ):
+            return self.client.complete_json_schema(
+                system=system,
+                prompt=prompt,
+                schema=schema,
                 max_tokens=max_tokens,
             )

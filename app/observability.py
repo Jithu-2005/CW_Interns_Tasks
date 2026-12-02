@@ -18,6 +18,14 @@ class LangfuseClient(Protocol):
         model: str | None = None,
     ) -> AbstractContextManager[Any]: ...
 
+    def score_current_trace(
+        self,
+        *,
+        name: str,
+        value: float | str,
+        data_type: Literal["NUMERIC", "BOOLEAN"] | None = None,
+    ) -> None: ...
+
     def flush(self) -> None: ...
 
 

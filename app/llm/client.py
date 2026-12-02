@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol
 
+from pydantic import BaseModel
+
 
 class LLMError(RuntimeError):
     pass
@@ -35,3 +37,12 @@ class LLMClientProtocol(Protocol):
         prompt: str,
         max_tokens: int = 1200,
     ) -> dict[str, object]: ...
+
+    def complete_json_schema(
+        self,
+        *,
+        system: str,
+        prompt: str,
+        schema: type[BaseModel],
+        max_tokens: int = 4096,
+    ) -> BaseModel: ...

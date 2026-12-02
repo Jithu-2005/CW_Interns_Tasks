@@ -7,17 +7,19 @@ import asyncio
 import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
+from uuid import uuid4
 
 from deepeval.metrics import AnswerRelevancyMetric, FaithfulnessMetric, GEval
 from deepeval.models import DeepEvalBaseLLM
 from deepeval.test_case import LLMTestCase, SingleTurnParams
+from pydantic import BaseModel
 
 from app.api.dependencies import create_rag_service
 from app.core.config import Settings, get_settings
 from app.llm.client import LLMClientProtocol
 from app.llm.openrouter import OpenRouterClient
-from app.observability import create_langfuse_client
+from app.observability import LangfuseClient, create_langfuse_client, observation
 from scripts.evaluate_rag import canonical_section_path
 
 
@@ -25,6 +27,11 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DATASET = ROOT / "tests" / "evaluation" / "rag_questions.jsonl"
 DEFAULT_OUTPUT = ROOT / "data" / "rag" / "deepeval_results.json"
 _REFUSAL_SIGNALS = ("unavailable", "not published", "confidential", "cannot provide")
+
+
+class MetricScore(TypedDict):
+    score: float
+    passed: bool
 
 
 class OpenRouterJudge(DeepEvalBaseLLM):
@@ -39,11 +46,22 @@ class OpenRouterJudge(DeepEvalBaseLLM):
         return self
 
     def generate(self, prompt: str, **kwargs: Any) -> str:
-        kwargs.pop("schema", None)
+        schema = kwargs.pop("schema", None)
         if kwargs:
             raise TypeError("DeepEval supplied unsupported OpenRouter judge options.")
+        system = "You are a neutral evaluator. Follow the evaluation instructions precisely."
+        if schema is not None:
+            if not isinstance(schema, type) or not issubclass(schema, BaseModel):
+                raise ValueError("DeepEval supplied an unsupported OpenRouter judge schema.")
+            result = self._client.complete_json_schema(
+                system=system,
+                prompt=prompt,
+                schema=schema,
+                max_tokens=4096,
+            )
+            return result.model_dump_json()
         return self._client.complete_text(
-            system="You are a neutral evaluator. Follow the evaluation instructions precisely.",
+            system=system,
             prompt=prompt,
             max_tokens=1200,
         ).text
@@ -101,7 +119,7 @@ def refusal_matches_expected(expected_answer: str, actual_answer: str) -> bool:
     return any(signal in actual for signal in _REFUSAL_SIGNALS)
 
 
-def _score(metric: Any, test_case: LLMTestCase) -> dict[str, object]:
+def _score(metric: Any, test_case: LLMTestCase) -> MetricScore:
     metric.measure(test_case)
     if metric.score is None:
         raise RuntimeError(f"DeepEval metric {metric.__class__.__name__} returned no score.")
@@ -110,6 +128,33 @@ def _score(metric: Any, test_case: LLMTestCase) -> dict[str, object]:
         "score": score,
         "passed": score >= float(metric.threshold),
     }
+
+
+def _publish_langfuse_scores(
+    langfuse: LangfuseClient | None,
+    *,
+    metrics: dict[str, MetricScore],
+    citation_correct: bool | None,
+    refusal_correct: bool | None,
+) -> None:
+    if langfuse is None:
+        return
+    for metric_name, result in metrics.items():
+        langfuse.score_current_trace(
+            name=metric_name,
+            value=result["score"],
+            data_type="NUMERIC",
+        )
+    for metric_name, result in (
+        ("citation_accuracy", citation_correct),
+        ("refusal_accuracy", refusal_correct),
+    ):
+        if result is not None:
+            langfuse.score_current_trace(
+                name=metric_name,
+                value=1.0 if result else 0.0,
+                data_type="BOOLEAN",
+            )
 
 
 def evaluate_answers(
@@ -167,49 +212,72 @@ def evaluate_answers(
     faithfulness = FaithfulnessMetric(model=judge, async_mode=False)
     relevancy = AnswerRelevancyMetric(model=judge, async_mode=False)
 
+    evaluation_run_id = str(uuid4())
     rows: list[dict[str, object]] = []
     answerable_rows: list[dict[str, object]] = []
     unsupported_rows: list[dict[str, object]] = []
     for item in questions:
-        answer, evidence = rag.answer_with_evidence(item["question"])
-        actual_answer = str(answer["assistant_message"])
-        test_case = build_test_case(
-            name=str(item["id"]),
-            question=str(item["question"]),
-            expected_answer=str(item["expected_answer"]),
-            actual_answer=actual_answer,
-            retrieval_context=[chunk.text for chunk in evidence.chunks],
-        )
-        citations = answer.get("citations", [])
-        if not isinstance(citations, list):
-            raise TypeError("RAG citations must be a list.")
-        expected_sections = item.get("relevant_sections", [])
-        unsupported = item.get("answerability") == "unsupported_exact_value"
-        correctness_result = _score(correctness, test_case)
-        refusal_correct = (
-            bool(correctness_result["passed"])
-            and refusal_matches_expected(str(item["expected_answer"]), actual_answer)
-            if unsupported
-            else None
-        )
-        row: dict[str, object] = {
-            "id": item["id"],
-            "answer_status": answer["status"],
-            "citation_correct": (
+        case_id = str(item["id"])
+        with observation(
+            langfuse,
+            name="deepeval.evaluate_case",
+            as_type="chain",
+            metadata={
+                "evaluation_run_id": evaluation_run_id,
+                "dataset": dataset.name,
+                "case_id": case_id,
+                "judge_model": settings.llm_model,
+            },
+        ):
+            answer, evidence = rag.answer_with_evidence(item["question"])
+            actual_answer = str(answer["assistant_message"])
+            test_case = build_test_case(
+                name=case_id,
+                question=str(item["question"]),
+                expected_answer=str(item["expected_answer"]),
+                actual_answer=actual_answer,
+                retrieval_context=[chunk.text for chunk in evidence.chunks],
+            )
+            citations = answer.get("citations", [])
+            if not isinstance(citations, list):
+                raise TypeError("RAG citations must be a list.")
+            expected_sections = item.get("relevant_sections", [])
+            unsupported = item.get("answerability") == "unsupported_exact_value"
+            correctness_result = _score(correctness, test_case)
+            refusal_correct = (
+                bool(correctness_result["passed"])
+                and refusal_matches_expected(str(item["expected_answer"]), actual_answer)
+                if unsupported
+                else None
+            )
+            citation_correct = (
                 None
                 if unsupported
                 else citations_match_expected(citations, expected_sections)
-            ),
-            "refusal_correct": refusal_correct,
-            "metrics": {"answer_correctness": correctness_result},
-        }
-        if not unsupported:
-            row["metrics"]["faithfulness"] = _score(faithfulness, test_case)
-            row["metrics"]["answer_relevancy"] = _score(relevancy, test_case)
-            answerable_rows.append(row)
-        else:
-            unsupported_rows.append(row)
-        rows.append(row)
+            )
+            metrics: dict[str, MetricScore] = {
+                "answer_correctness": correctness_result,
+            }
+            row: dict[str, object] = {
+                "id": item["id"],
+                "answer_status": answer["status"],
+                "citation_correct": citation_correct,
+                "refusal_correct": refusal_correct,
+                "metrics": metrics,
+            }
+            if not unsupported:
+                metrics["faithfulness"] = _score(faithfulness, test_case)
+                metrics["answer_relevancy"] = _score(relevancy, test_case)
+                answerable_rows.append(row)
+            else:
+                unsupported_rows.append(row)
+            _publish_langfuse_scores(
+                langfuse,
+                metrics=metrics,
+                citation_correct=citation_correct,
+                refusal_correct=refusal_correct,
+            )
+            rows.append(row)
 
     def mean_metric(metric_name: str, selected_rows: list[dict[str, object]]) -> float | None:
         scores = [
@@ -233,6 +301,7 @@ def evaluate_answers(
     )
     report = {
         "dataset": str(dataset),
+        "evaluation_run_id": evaluation_run_id,
         "judge_model": settings.llm_model,
         "cases": len(rows),
         "summary": {
