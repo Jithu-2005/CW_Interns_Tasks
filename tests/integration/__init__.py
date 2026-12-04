@@ -1,1 +1,0 @@
-"""PostgreSQL-only integration tests."""
