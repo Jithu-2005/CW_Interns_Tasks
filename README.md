@@ -98,7 +98,9 @@ the policies with local CPU embeddings (the first run downloads BAAI/bge-small-e
 
 ```powershell
 uv run python -m scripts.ingest_policies
-uv run python -m scripts.evaluate_rag
+uv run python -m scripts.evaluate_rag              # Compare Vector, BM25, and Hybrid RRF across top_k=3, 4, 5
+uv run python -m scripts.evaluate_rag --rerank     # Compare Hybrid RRF baselines against pool-10 -> CrossEncoder top-3
+uv run python -m scripts.evaluate_rag --rerank-pools  # Compare reranker candidate pools (10, 15, 20 -> top-3)
 ```
 
 Chroma data and the ingestion manifest are generated under `data/rag/` and are ignored
@@ -125,8 +127,8 @@ answers with the configured OpenRouter model and reuses that provider for the
 DeepEval judge:
 
 ```powershell
-uv run python -m scripts.evaluate_answers --limit 3
-uv run python -m scripts.evaluate_answers
+uv run python -m scripts.evaluate_answers --limit 3  # Quick 3-question DeepEval + LLM-judge smoke run
+uv run python -m scripts.evaluate_answers            # Full DeepEval + LLM-judge answer & citation evaluation
 ```
 
 The full run requires `OPENROUTER_API_KEY`, `HR_LLM_PROVIDER=openrouter`, and
