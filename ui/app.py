@@ -103,24 +103,52 @@ def send_chat(message: str) -> None:
 
     append_message("user", message)
     client: APIClient = st.session_state.api_client
-    result = client.send_message(session["session_id"], message)
-    if not result.ok:
-        append_message("assistant", safe_error(result))
+    done_data: dict = {}
+    stream_error: str | None = None
+    citations: list = []
+
+    with st.chat_message("assistant"):
+        status_placeholder = st.empty()
+
+        def _token_stream():
+            nonlocal done_data, stream_error, citations
+            for evt in client.stream_message(session["session_id"], message):
+                name = evt.get("event")
+                data = evt.get("data") or {}
+                if name == "status":
+                    status_placeholder.caption(data.get("message", "Processing..."))
+                elif name == "sources":
+                    citations = data.get("citations") or []
+                elif name == "token":
+                    token = data.get("token", "")
+                    if token:
+                        yield token
+                elif name == "done":
+                    done_data = data
+                    status_placeholder.empty()
+                elif name == "error":
+                    stream_error = data.get("detail", "Streaming request failed.")
+                    status_placeholder.empty()
+
+        streamed_text = st.write_stream(_token_stream())
+
+    if stream_error is not None:
+        append_message("assistant", stream_error)
         st.session_state.pending_action = None
         _remove_pending_confirmation()
         return
 
-    pending_action = result.data.get("pending_action")
+    final_citations = done_data.get("citations") or citations
+    final_message = done_data.get("assistant_message") or (
+        streamed_text if isinstance(streamed_text, str) else "No response was returned."
+    )
+    pending_action = done_data.get("pending_action")
     _remove_pending_confirmation()
     st.session_state.pending_action = pending_action
-    append_message(
-        "assistant",
-        result.data.get("assistant_message", "No response was returned."),
-        result.data.get("citations") or [],
-    )
+    append_message("assistant", final_message, final_citations)
     if pending_action is not None:
         st.session_state.pending_confirmation_index = len(st.session_state.messages) - 1
-    st.session_state.last_status = result.data.get("status")
+    st.session_state.last_status = done_data.get("status")
 
 
 def _remove_pending_confirmation() -> None:

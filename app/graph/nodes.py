@@ -10,8 +10,43 @@ from sqlalchemy import select
 
 from app.database.models import EmployeeLeaveBalance, LeaveRequest
 from app.graph.context import GraphContext
-from app.graph.schemas import IntentResult, IntentType
+from app.graph.schemas import Intent, IntentResult, IntentType
 from app.graph.state import GraphState
+
+_FOLLOWUP_PHRASES = (
+    "in short",
+    "give me in short",
+    "short",
+    "shorter",
+    "minimize",
+    "minimise",
+    "summarize",
+    "summarise",
+    "summary",
+    "tl;dr",
+    "tldr",
+    "explain more",
+    "more details",
+    "elaborate",
+    "briefly",
+    "only leave policy",
+    "only sick leave",
+    "only annual leave",
+    "only casual leave",
+    "only wfh",
+    "only holidays",
+)
+
+
+def _has_assistant_history(messages: Any) -> bool:
+    return any(isinstance(msg, AIMessage) and str(msg.content).strip() for msg in (messages or []))
+
+
+def _is_contextual_followup(message: str) -> bool:
+    normalized = " ".join(message.lower().strip().split())
+    if not normalized:
+        return False
+    return any(phrase in normalized for phrase in _FOLLOWUP_PHRASES) or normalized.startswith("only ")
 
 
 async def reset_turn(state: GraphState, runtime: Any) -> dict[str, object]:
@@ -28,13 +63,23 @@ async def classify_intents(state: GraphState, runtime: Any) -> dict[str, object]
     classifier = getattr(runtime.context, "classifier", None)
     if classifier is None:
         raise RuntimeError("Intent classifier is unavailable")
+    message = state["current_user_message"]
+    if _has_assistant_history(state.get("messages")) and _is_contextual_followup(message):
+        return {
+            "detected_intents": [
+                Intent(
+                    intent_id="intent-1",
+                    sequence=1,
+                    intent_type=IntentType.FOLLOW_UP,
+                    text=message,
+                )
+            ]
+        }
     try:
-        result = classifier.classify(state["current_user_message"])
+        result = classifier.classify(message)
     except Exception:
         from app.graph.classifier import DeterministicIntentClassifier
-        result = DeterministicIntentClassifier().classify(
-            state["current_user_message"]
-        )
+        result = DeterministicIntentClassifier().classify(message)
     return {"detected_intents": result.intents}
 
 
@@ -47,6 +92,8 @@ def dispatch_intents(state: GraphState) -> list:
             sends.append(Send("greeting", {"intent": intent}))
         elif intent.intent_type == IntentType.POLICY_QUESTION:
             sends.append(Send("policy_qa", {"intent": intent}))
+        elif intent.intent_type == IntentType.FOLLOW_UP:
+            sends.append(Send("follow_up", {"intent": intent, "messages": state.get("messages", [])}))
         elif intent.intent_type == IntentType.CHECK_LEAVE_BALANCE:
             sends.append(Send("leave_balance", {"intent": intent}))
         elif intent.intent_type == IntentType.CHECK_LEAVE_STATUS:
@@ -76,7 +123,25 @@ def dispatch_intents(state: GraphState) -> list:
 async def policy_qa(payload: dict[str, object], runtime: Any) -> dict[str, object]:
     intent = payload["intent"]
     try:
-        result = await asyncio.to_thread(runtime.context.rag.answer, intent.text)
+        on_token = None
+        try:
+            from langgraph.config import get_stream_writer
+
+            writer = get_stream_writer()
+            if writer is not None:
+                on_token = lambda token: writer({"type": "token", "token": token})
+        except Exception:
+            on_token = None
+
+        if on_token is not None:
+            try:
+                result = await asyncio.to_thread(
+                    runtime.context.rag.answer, intent.text, on_token=on_token
+                )
+            except TypeError:
+                result = await asyncio.to_thread(runtime.context.rag.answer, intent.text)
+        else:
+            result = await asyncio.to_thread(runtime.context.rag.answer, intent.text)
         intent_result = IntentResult(
             intent_id=intent.intent_id,
             sequence=intent.sequence,
@@ -203,6 +268,107 @@ async def greeting(payload: dict[str, object], runtime: Any) -> dict[str, object
         assistant_message="Hi! I can help with HR policies, leave balances, and leave requests.",
     )
     return {"intent_results": {intent.intent_id: result}}
+
+
+async def follow_up(payload: dict[str, object], runtime: Any) -> dict[str, object]:
+    intent = payload["intent"]
+    history = [
+        msg
+        for msg in (payload.get("messages") or [])[-6:]
+        if isinstance(msg, (HumanMessage, AIMessage)) and str(msg.content).strip()
+    ]
+    last_ai = next(
+        (str(msg.content) for msg in reversed(history) if isinstance(msg, AIMessage)),
+        "",
+    )
+    if not last_ai:
+        return {
+            "intent_results": {
+                intent.intent_id: IntentResult(
+                    intent_id=intent.intent_id,
+                    sequence=intent.sequence,
+                    status="unavailable",
+                    assistant_message="There is no previous response to refine. Please ask an HR policy or leave question.",
+                )
+            }
+        }
+
+    llm = getattr(getattr(runtime.context, "rag", None), "llm", None)
+    if llm is None:
+        return {
+            "intent_results": {
+                intent.intent_id: IntentResult(
+                    intent_id=intent.intent_id,
+                    sequence=intent.sequence,
+                    status="completed",
+                    assistant_message=last_ai,
+                )
+            }
+        }
+
+    on_token = None
+    try:
+        from langgraph.config import get_stream_writer
+
+        writer = get_stream_writer()
+        if writer is not None:
+            on_token = lambda token: writer({"type": "token", "token": token})
+    except Exception:
+        on_token = None
+
+    history_text = "\n".join(
+        f"{'User' if isinstance(m, HumanMessage) else 'Assistant'}: {m.content}"
+        for m in history
+    )
+    system_prompt = (
+        "You are a concise HR assistant. Answer the user's follow-up request using ONLY "
+        "the conversation history below. If the user asks for a shorter or summarized version, "
+        "be brief and use bullet points when helpful. If they ask to filter to a specific topic, "
+        "include only that topic from the prior response. Preserve any citation labels like [S1] "
+        "and do not invent new facts."
+    )
+    user_prompt = f"Conversation history:\n{history_text}\n\nFollow-up request: {intent.text}"
+
+    def _run_llm() -> str:
+        if on_token is not None and hasattr(llm, "stream_text"):
+            chunks: list[str] = []
+            for token in llm.stream_text(
+                system=system_prompt,
+                prompt=user_prompt,
+                max_tokens=500,
+            ):
+                chunks.append(token)
+                on_token(token)
+            return "".join(chunks)
+        return llm.complete_text(
+            system=system_prompt,
+            prompt=user_prompt,
+            max_tokens=500,
+        ).text
+
+    try:
+        answer_text = (await asyncio.to_thread(_run_llm)).strip() or last_ai
+        return {
+            "intent_results": {
+                intent.intent_id: IntentResult(
+                    intent_id=intent.intent_id,
+                    sequence=intent.sequence,
+                    status="completed",
+                    assistant_message=answer_text,
+                )
+            }
+        }
+    except Exception:
+        return {
+            "intent_results": {
+                intent.intent_id: IntentResult(
+                    intent_id=intent.intent_id,
+                    sequence=intent.sequence,
+                    status="error",
+                    assistant_message="Unable to refine the previous response right now.",
+                )
+            }
+        }
 
 
 async def compose_response(state: GraphState, runtime: Any) -> dict[str, object]:

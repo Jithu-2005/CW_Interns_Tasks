@@ -11,6 +11,7 @@ from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
 from app.database.connection import Database
 from app.api.routes.chat import router as chat_router
+from app.api.routes.chat import stream_router as chat_stream_router
 from app.api.routes.health import router as health_router
 from app.api.routes.sessions import router as sessions_router
 from app.observability import create_langfuse_client
@@ -52,6 +53,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(health_router)
     application.include_router(sessions_router)
     application.include_router(chat_router)
+    application.include_router(chat_stream_router)
 
     @application.exception_handler(RequestValidationError)
     async def validation_error_handler(

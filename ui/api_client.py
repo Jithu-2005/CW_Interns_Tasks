@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -51,6 +53,41 @@ class APIClient:
             f"/api/v1/sessions/{session_id}/messages",
             json={"message": message},
         )
+
+    def stream_message(self, session_id: str, message: str) -> Iterator[dict[str, Any]]:
+        try:
+            with self.client.stream(
+                "POST",
+                f"{self.base_url}/api/chat/stream",
+                json={"session_id": session_id, "message": message},
+            ) as response:
+                if not response.is_success:
+                    try:
+                        err = response.json()
+                        detail = err.get("detail", "Streaming request failed.")
+                    except ValueError:
+                        detail = "Streaming request failed."
+                    yield {"event": "error", "data": {"detail": detail}}
+                    return
+
+                event_name = "message"
+                for raw_line in response.iter_lines():
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    if line.startswith("event:"):
+                        event_name = line[6:].strip()
+                    elif line.startswith("data:"):
+                        data_str = line[5:].strip()
+                        try:
+                            parsed = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            parsed = {"detail": data_str}
+                        yield {"event": event_name, "data": parsed}
+        except httpx.TimeoutException:
+            yield {"event": "error", "data": {"detail": "Backend request timed out."}}
+        except httpx.HTTPError:
+            yield {"event": "error", "data": {"detail": "Backend is unavailable."}}
 
     def _request(
         self,

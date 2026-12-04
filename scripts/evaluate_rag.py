@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import argparse
 import json
+import time
 from pathlib import Path
 from typing import Iterable
 
 from app.rag.embeddings import BgeEmbeddingService
 from app.rag.hybrid_retriever import HybridPolicyRetriever
 from app.rag.keyword_retriever import PolicyBm25Retriever
+from app.rag.reranker import CrossEncoderReranker
 from app.rag.schemas import RetrievedChunk
 from app.rag.vector_store import ChromaPolicyStore
 
@@ -25,7 +28,10 @@ def canonical_section_path(section_path: str) -> str:
         canonical = " > ".join(parts)
     else:
         canonical = " > ".join([parts[0], parts[-1]])
-    return canonical.replace("4.3 Casual Leave (CL)", "4.3 Casual Leave")
+    return (
+        canonical.replace("4.2 Sick Leave (SL)", "4.2 Sick Leave")
+        .replace("4.3 Casual Leave (CL)", "4.3 Casual Leave")
+    )
 
 
 def metrics_for(results: Iterable[RetrievedChunk], expected: set[str], top_k: int) -> dict[str, object]:
@@ -151,13 +157,206 @@ def evaluate(dataset: Path, *, top_k: int = 5) -> dict[str, object]:
     }
 
 
+def compare_top_k(
+    dataset: Path,
+    k_values: tuple[int, ...] = (3, 4, 5),
+) -> dict[str, object]:
+    """Compare vector, BM25, and hybrid RRF retrieval across multiple top_k values."""
+    configurations: list[dict[str, object]] = []
+    runs_by_k: dict[str, dict[str, object]] = {}
+    for k in k_values:
+        result = evaluate(dataset, top_k=k)
+        runs_by_k[str(k)] = result
+        methods = result["methods"]
+        for method_name in ("vector", "bm25", "hybrid_rrf"):
+            metrics = methods[method_name]
+            configurations.append(
+                {
+                    "top_k": k,
+                    "method": method_name,
+                    "questions": metrics["questions"],
+                    "precision_at_k": metrics["precision_at_k"],
+                    "recall_at_k": metrics["recall_at_k"],
+                }
+            )
+    return {
+        "dataset": str(dataset),
+        "k_values": list(k_values),
+        "configurations": configurations,
+        "runs": runs_by_k,
+    }
+
+
+def evaluate_reranker_experiment(
+    dataset: Path,
+    *,
+    candidate_k: int = 10,
+    top_k: int = 3,
+) -> dict[str, object]:
+    """Compare baseline Hybrid RRF against RRF (top candidate_k) + CrossEncoder reranker (top_k)."""
+    embedder = BgeEmbeddingService()
+    store = ChromaPolicyStore()
+    reranker = CrossEncoderReranker()
+    baseline_k3 = HybridPolicyRetriever(store, embedder, dense_k=3, sparse_k=3, result_k=3)
+    baseline_k5 = HybridPolicyRetriever(store, embedder, dense_k=5, sparse_k=5, result_k=5)
+    reranked = HybridPolicyRetriever(
+        store,
+        embedder,
+        dense_k=candidate_k,
+        sparse_k=candidate_k,
+        result_k=top_k,
+        reranker=reranker,
+        candidate_k=candidate_k,
+    )
+
+    rows_k3: list[dict[str, object]] = []
+    rows_k5: list[dict[str, object]] = []
+    rows_reranked: list[dict[str, object]] = []
+    latencies_k3: list[float] = []
+    latencies_k5: list[float] = []
+    latencies_reranked: list[float] = []
+
+    for line in dataset.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        item = json.loads(line)
+        expected = set(item["relevant_sections"])
+        if item.get("answerability") == "unsupported_exact_value" or not expected:
+            continue
+        question = item["question"]
+
+        t0 = time.perf_counter()
+        res_k3 = list(baseline_k3.retrieve(question).chunks)
+        latencies_k3.append((time.perf_counter() - t0) * 1000)
+        rows_k3.append(metrics_for(res_k3, expected, 3))
+
+        t0 = time.perf_counter()
+        res_k5 = list(baseline_k5.retrieve(question).chunks)
+        latencies_k5.append((time.perf_counter() - t0) * 1000)
+        rows_k5.append(metrics_for(res_k5, expected, 5))
+
+        t0 = time.perf_counter()
+        res_reranked = list(reranked.retrieve(question).chunks)
+        latencies_reranked.append((time.perf_counter() - t0) * 1000)
+        rows_reranked.append(metrics_for(res_reranked, expected, top_k))
+
+    def _summarize(rows: list[dict[str, object]], latencies: list[float]) -> dict[str, float | int]:
+        agg = _aggregate(rows)
+        agg["avg_latency_ms"] = sum(latencies) / len(latencies) if latencies else 0.0
+        return agg
+
+    return {
+        "dataset": str(dataset),
+        "reranker_model": reranker.model_name,
+        "candidate_k": candidate_k,
+        "top_k": top_k,
+        "configurations": {
+            "baseline_hybrid_rrf_k3": _summarize(rows_k3, latencies_k3),
+            "baseline_hybrid_rrf_k5": _summarize(rows_k5, latencies_k5),
+            "hybrid_rrf_reranked_k3": _summarize(rows_reranked, latencies_reranked),
+        },
+    }
+
+
+def compare_reranker_pools(
+    dataset: Path,
+    *,
+    candidate_ks: tuple[int, ...] = (10, 15, 20),
+    top_k: int = 3,
+) -> dict[str, object]:
+    """Compare Hybrid RRF top-k baseline against reranked candidate pools (10, 15, 20 -> top 3)."""
+    embedder = BgeEmbeddingService()
+    store = ChromaPolicyStore()
+    reranker = CrossEncoderReranker()
+    baseline = HybridPolicyRetriever(store, embedder, dense_k=top_k, sparse_k=top_k, result_k=top_k)
+    pool_retrievers = {
+        ck: HybridPolicyRetriever(
+            store,
+            embedder,
+            dense_k=ck,
+            sparse_k=ck,
+            result_k=top_k,
+            reranker=reranker,
+            candidate_k=ck,
+        )
+        for ck in candidate_ks
+    }
+
+    rows_by_cfg: dict[str, list[dict[str, object]]] = {"baseline_hybrid_rrf_k3": []}
+    latencies_by_cfg: dict[str, list[float]] = {"baseline_hybrid_rrf_k3": []}
+    for ck in candidate_ks:
+        key = f"hybrid_rrf_reranked_k{top_k}_pool_{ck}"
+        rows_by_cfg[key] = []
+        latencies_by_cfg[key] = []
+
+    for line in dataset.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        item = json.loads(line)
+        expected = set(item["relevant_sections"])
+        if item.get("answerability") == "unsupported_exact_value" or not expected:
+            continue
+        question = item["question"]
+
+        t0 = time.perf_counter()
+        base_res = list(baseline.retrieve(question).chunks)
+        latencies_by_cfg["baseline_hybrid_rrf_k3"].append((time.perf_counter() - t0) * 1000)
+        rows_by_cfg["baseline_hybrid_rrf_k3"].append(metrics_for(base_res, expected, top_k))
+
+        for ck, retriever in pool_retrievers.items():
+            key = f"hybrid_rrf_reranked_k{top_k}_pool_{ck}"
+            t0 = time.perf_counter()
+            res = list(retriever.retrieve(question).chunks)
+            latencies_by_cfg[key].append((time.perf_counter() - t0) * 1000)
+            rows_by_cfg[key].append(metrics_for(res, expected, top_k))
+
+    configurations: dict[str, dict[str, float | int]] = {}
+    for key, rows in rows_by_cfg.items():
+        agg = _aggregate(rows)
+        lats = latencies_by_cfg[key]
+        agg["avg_latency_ms"] = sum(lats) / len(lats) if lats else 0.0
+        configurations[key] = agg
+
+    return {
+        "dataset": str(dataset),
+        "reranker_model": reranker.model_name,
+        "candidate_ks": list(candidate_ks),
+        "top_k": top_k,
+        "configurations": configurations,
+    }
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rerank", action="store_true", help="Run the reranker experiment.")
+    parser.add_argument(
+        "--rerank-pools",
+        action="store_true",
+        help="Compare reranker candidate pools (10, 15, 20 -> top 3) against Hybrid RRF top-3.",
+    )
+    args = parser.parse_args()
+
     dataset = Path(__file__).resolve().parents[1] / "tests" / "evaluation" / "rag_questions.jsonl"
-    output = Path(__file__).resolve().parents[1] / "data" / "rag" / "evaluation_results.json"
-    result = evaluate(dataset)
+    if args.rerank_pools:
+        output = Path(__file__).resolve().parents[1] / "data" / "rag" / "reranker_pool_comparison.json"
+        report = compare_reranker_pools(dataset, candidate_ks=(10, 15, 20), top_k=3)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(json.dumps(report["configurations"], indent=2, sort_keys=True))
+        return
+    if args.rerank:
+        output = Path(__file__).resolve().parents[1] / "data" / "rag" / "reranker_experiment.json"
+        report = evaluate_reranker_experiment(dataset)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(json.dumps(report["configurations"], indent=2, sort_keys=True))
+        return
+
+    output = Path(__file__).resolve().parents[1] / "data" / "rag" / "evaluation_comparison.json"
+    comparison = compare_top_k(dataset, (3, 4, 5))
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    print(json.dumps(result, indent=2, sort_keys=True))
+    output.write_text(json.dumps(comparison, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(json.dumps(comparison["configurations"], indent=2, sort_keys=True))
 
 
 if __name__ == "__main__":

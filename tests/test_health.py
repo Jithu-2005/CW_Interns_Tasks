@@ -27,7 +27,8 @@ def test_application_metadata_comes_from_settings() -> None:
     assert response.json()["info"]["title"] == "Test Service"
 
 
-def test_ready_reports_not_ready_when_database_is_unconfigured() -> None:
+def test_ready_reports_not_ready_when_database_is_unconfigured(monkeypatch) -> None:
+    monkeypatch.delenv("HR_DATABASE_URL", raising=False)
     app = create_app(Settings(_env_file=None))
     app.state.rag_service = SimpleNamespace(
         store=SimpleNamespace(collection=SimpleNamespace(count=lambda: 62))
@@ -39,6 +40,7 @@ def test_ready_reports_not_ready_when_database_is_unconfigured() -> None:
 
 
 def test_ready_uses_configured_rag_factory(monkeypatch):
+    monkeypatch.delenv("HR_DATABASE_URL", raising=False)
     app = create_app(Settings(_env_file=None))
 
     class FakeRAG:

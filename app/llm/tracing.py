@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+
 from pydantic import BaseModel
 
 from app.llm.client import LLMResponse
@@ -29,6 +31,26 @@ class TracingLLMClient:
             model=self.model,
         ):
             return self.client.complete_text(
+                system=system,
+                prompt=prompt,
+                max_tokens=max_tokens,
+            )
+
+    def stream_text(
+        self,
+        *,
+        system: str,
+        prompt: str,
+        max_tokens: int = 800,
+    ) -> Iterator[str]:
+        with observation(
+            self.langfuse,
+            name="openrouter.stream_text",
+            as_type="generation",
+            metadata={"operation": "stream_text"},
+            model=self.model,
+        ):
+            yield from self.client.stream_text(
                 system=system,
                 prompt=prompt,
                 max_tokens=max_tokens,

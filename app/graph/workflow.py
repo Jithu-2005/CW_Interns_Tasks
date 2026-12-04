@@ -10,6 +10,7 @@ from app.graph.nodes import (
     classify_intents,
     compose_response,
     dispatch_intents,
+    follow_up,
     greeting,
     leave_balance,
     leave_status,
@@ -31,6 +32,7 @@ def build_read_only_graph(checkpointer=None):
     graph.add_node("leave_status", leave_status)
     graph.add_node("unsupported", unsupported)
     graph.add_node("greeting", greeting)
+    graph.add_node("follow_up", follow_up)
     graph.add_node("leave_workflow", prepare_leave_request)
     graph.add_node("await_confirmation", await_confirmation)
     graph.add_node("compose_response", compose_response)
@@ -45,11 +47,13 @@ def build_read_only_graph(checkpointer=None):
             "leave_balance": "leave_balance",
             "leave_status": "leave_status",
             "leave_workflow": "leave_workflow",
+            "follow_up": "follow_up",
             "unsupported": "unsupported",
             "greeting": "greeting",
         },
     )
     graph.add_edge("policy_qa", "compose_response")
+    graph.add_edge("follow_up", "compose_response")
     graph.add_edge("leave_balance", "compose_response")
     graph.add_edge("leave_status", "compose_response")
     graph.add_edge("leave_workflow", "await_confirmation")

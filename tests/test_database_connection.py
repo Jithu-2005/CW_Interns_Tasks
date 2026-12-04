@@ -7,7 +7,10 @@ from app.core.config import Settings
 from app.database.connection import get_async_database_url
 
 
-def test_database_url_is_optional_until_database_operations() -> None:
+def test_database_url_is_optional_until_database_operations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("HR_DATABASE_URL", raising=False)
     with pytest.raises(RuntimeError, match="HR_DATABASE_URL is required"):
         get_async_database_url(Settings(_env_file=None))
 

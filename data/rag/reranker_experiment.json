@@ -1,0 +1,26 @@
+{
+  "candidate_k": 10,
+  "configurations": {
+    "baseline_hybrid_rrf_k3": {
+      "avg_latency_ms": 51.762531844856724,
+      "precision_at_k": 0.3939393939393939,
+      "questions": 22,
+      "recall_at_k": 0.9090909090909091
+    },
+    "baseline_hybrid_rrf_k5": {
+      "avg_latency_ms": 44.034895444796845,
+      "precision_at_k": 0.2545454545454546,
+      "questions": 22,
+      "recall_at_k": 0.9545454545454546
+    },
+    "hybrid_rrf_reranked_k3": {
+      "avg_latency_ms": 574.0316636405292,
+      "precision_at_k": 0.4090909090909091,
+      "questions": 22,
+      "recall_at_k": 0.9318181818181818
+    }
+  },
+  "dataset": "C:\\cog\\HR_ASSISTANT\\tests\\evaluation\\rag_questions.jsonl",
+  "reranker_model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+  "top_k": 3
+}

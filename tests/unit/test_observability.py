@@ -9,11 +9,16 @@ from app.llm.tracing import TracingLLMClient
 from app.observability import create_langfuse_client
 
 
-def test_langfuse_is_disabled_by_default() -> None:
+def test_langfuse_is_disabled_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HR_LANGFUSE_ENABLED", raising=False)
+    monkeypatch.delenv("HR_LANGFUSE_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("HR_LANGFUSE_SECRET_KEY", raising=False)
     assert create_langfuse_client(Settings(_env_file=None)) is None
 
 
-def test_enabled_langfuse_requires_both_keys() -> None:
+def test_enabled_langfuse_requires_both_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HR_LANGFUSE_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("HR_LANGFUSE_SECRET_KEY", raising=False)
     settings = Settings(langfuse_enabled=True, _env_file=None)
 
     with pytest.raises(ValueError, match="public and secret keys"):

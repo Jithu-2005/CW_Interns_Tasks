@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
 
 import httpx
 from pydantic import BaseModel, SecretStr, ValidationError
@@ -53,6 +54,58 @@ class OpenRouterClient:
         )
         content = _message_content(data)
         return LLMResponse(text=content)
+
+    def stream_text(
+        self,
+        *,
+        system: str,
+        prompt: str,
+        max_tokens: int = 800,
+    ) -> Iterator[str]:
+        payload: dict[str, object] = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt},
+            ],
+            "max_tokens": max_tokens,
+            "stream": True,
+        }
+        headers = {
+            "Authorization": f"Bearer {self.api_key.get_secret_value()}",
+            "Content-Type": "application/json",
+        }
+        try:
+            with self.client.stream(
+                "POST",
+                f"{self.base_url}/chat/completions",
+                headers=headers,
+                json=payload,
+            ) as response:
+                if response.status_code >= 400:
+                    raise LLMError(
+                        f"OpenRouter streaming failed with status {response.status_code}"
+                    )
+                for raw_line in response.iter_lines():
+                    line = raw_line.strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    token = delta.get("content")
+                    if isinstance(token, str) and token:
+                        yield token
+        except httpx.HTTPError as exc:
+            raise LLMError("OpenRouter streaming request failed") from exc
 
     def complete_json(
         self,

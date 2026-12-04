@@ -71,13 +71,20 @@ class RAGService:
         self.llm = llm
         self.langfuse = langfuse
 
-    def answer(self, message: str) -> dict[str, object]:
-        result, _ = self.answer_with_evidence(message)
+    def answer(
+        self,
+        message: str,
+        *,
+        on_token: Any | None = None,
+    ) -> dict[str, object]:
+        result, _ = self.answer_with_evidence(message, on_token=on_token)
         return result
 
     def answer_with_evidence(
         self,
         message: str,
+        *,
+        on_token: Any | None = None,
     ) -> tuple[dict[str, object], EvidenceBundle]:
         with observation(
             self.langfuse,
@@ -90,9 +97,14 @@ class RAGService:
                 as_type="retriever",
             ):
                 evidence = self.retriever.retrieve(message)
-            return self._answer_evidence(evidence), evidence
+            return self._answer_evidence(evidence, on_token=on_token), evidence
 
-    def _answer_evidence(self, evidence: EvidenceBundle) -> dict[str, object]:
+    def _answer_evidence(
+        self,
+        evidence: EvidenceBundle,
+        *,
+        on_token: Any | None = None,
+    ) -> dict[str, object]:
         with observation(
             self.langfuse,
             name="rag.assess_evidence",
@@ -108,19 +120,31 @@ class RAGService:
             }
         if self.llm is not None:
             try:
-                draft = self.llm.complete_text(
-                    system=(
-                        "Return a concise policy answer using only the numbered evidence "
-                        "supplied in the user prompt. Put [S1], [S2], or another exact "
-                        "retrieved source label immediately after each factual claim. "
-                        "Do not add dates, eligibility, amounts, names, or rules absent "
-                        "from the evidence. Do not add uncited claims or invented source "
-                        "labels. If the evidence does not support the question, return "
-                        "the exact sentence: This information is unavailable in the "
-                        "supplied policy knowledge base."
-                    ),
-                    prompt=build_grounded_prompt(evidence),
-                ).text
+                system_prompt = (
+                    "Return a concise policy answer using only the numbered evidence "
+                    "supplied in the user prompt. Put [S1], [S2], or another exact "
+                    "retrieved source label immediately after each factual claim. "
+                    "Do not add dates, eligibility, amounts, names, or rules absent "
+                    "from the evidence. Do not add uncited claims or invented source "
+                    "labels. If the evidence does not support the question, return "
+                    "the exact sentence: This information is unavailable in the "
+                    "supplied policy knowledge base."
+                )
+                user_prompt = build_grounded_prompt(evidence)
+                if on_token is not None and hasattr(self.llm, "stream_text"):
+                    chunks: list[str] = []
+                    for token in self.llm.stream_text(
+                        system=system_prompt,
+                        prompt=user_prompt,
+                    ):
+                        chunks.append(token)
+                        on_token(token)
+                    draft = "".join(chunks)
+                else:
+                    draft = self.llm.complete_text(
+                        system=system_prompt,
+                        prompt=user_prompt,
+                    ).text
                 with observation(
                     self.langfuse,
                     name="rag.validate_answer",
